@@ -11,12 +11,14 @@ import { soundEngine } from '../utils/soundEngine';
 
 export interface SpinningWheelHandle {
   spin: (power?: number) => void;
+  stop: () => void;
 }
 
 interface SpinningWheelProps {
   canSpin: boolean;
   onSpinStart: () => void;
   onSpinComplete: (wedge: WheelWedge) => void;
+  autoMode?: boolean;
   size?: number;
 }
 
@@ -420,9 +422,23 @@ export const SpinningWheel = forwardRef<SpinningWheelHandle, SpinningWheelProps>
       [drawWheel]
     );
 
+    const stopWheel = useCallback(() => {
+      isSpinningRef.current = false;
+      velocityRef.current = 0;
+      flapperAngleRef.current = 0;
+      flapperVelRef.current = 0;
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      lastTimeRef.current = 0;
+      drawWheel();
+    }, [drawWheel]);
+
     const launchSpin = useCallback(
-      (customPower?: number) => {
-        if (!canSpinRef.current || isSpinningRef.current) return;
+      (customPower?: number, bypassCanSpin = false) => {
+        if (!bypassCanSpin && !canSpinRef.current) return;
+        if (isSpinningRef.current && !bypassCanSpin) return;
         soundEngine.unlock();
         soundEngine.playSpinLaunch();
 
@@ -450,9 +466,10 @@ export const SpinningWheel = forwardRef<SpinningWheelHandle, SpinningWheelProps>
     useImperativeHandle(
       ref,
       () => ({
-        spin: (power?: number) => launchSpin(power),
+        spin: (power?: number) => launchSpin(power, true),
+        stop: () => stopWheel(),
       }),
-      [launchSpin]
+      [launchSpin, stopWheel]
     );
 
     // Responsive sizing via ResizeObserver
@@ -463,7 +480,7 @@ export const SpinningWheel = forwardRef<SpinningWheelHandle, SpinningWheelProps>
       const updateSize = () => {
         const rect = container.getBoundingClientRect();
         const available = Math.min(rect.width, rect.height || rect.width);
-        const clamped = Math.max(240, Math.min(430, Math.floor(available)));
+        const clamped = Math.max(210, Math.min(370, Math.floor(available)));
         if (clamped !== canvasSizeRef.current) {
           canvasSizeRef.current = clamped;
           setCanvasSize(clamped);
@@ -591,7 +608,7 @@ export const SpinningWheel = forwardRef<SpinningWheelHandle, SpinningWheelProps>
     return (
       <div
         ref={containerRef}
-        className="w-full flex-1 min-h-[240px] max-h-[435px] flex items-center justify-center relative select-none"
+        className="w-full flex-1 min-h-[210px] max-h-[375px] flex items-center justify-center relative select-none"
       >
         <canvas
           ref={canvasRef}

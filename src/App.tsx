@@ -1,714 +1,925 @@
-import React, { useState, useRef, useMemo, useCallback, useEffect } from 'react';
-import { Volume2, VolumeX, SlidersHorizontal, RotateCcw } from 'lucide-react';
+import React, {
+  useState,
+  useRef,
+  useMemo,
+  useCallback,
+  useEffect,
+} from 'react';
+import { Volume2, VolumeX, SlidersHorizontal } from 'lucide-react';
 import {
   PUZZLE_BANK,
-  PuzzleCategory,
   PuzzleItem,
   layoutPuzzleToGrid,
   normalizeForSolve,
   isVowel,
+  CONSONANTS,
+  VOWELS,
   getUniqueLettersInPhrase,
 } from './data/puzzles';
-import {
-  WheelWedge,
-  VOWEL_COST,
-  SOLO_MAX_LIVES,
-} from './data/wheelConfig';
+import { WheelWedge } from './data/wheelConfig';
 import { soundEngine } from './utils/soundEngine';
 import { PuzzleBoard } from './components/PuzzleBoard';
-import { SpinningWheel, SpinningWheelHandle } from './components/SpinningWheel';
-import { Scoreboard, Player, formatGBP } from './components/Scoreboard';
 import {
-  ActionButtons,
-  LetterKeyboard,
-  TurnPhase,
-} from './components/ControlDeck';
-import { StartScreen, GameStartConfig } from './components/StartScreen';
+  SpinningWheel,
+  SpinningWheelHandle,
+} from './components/SpinningWheel';
 import {
-  SolveModal,
-  CustomPuzzleModal,
-  FreeSpinModal,
-  RoundEndModal,
-} from './components/Modals';
+  RoundPotBar,
+  VotingChartPanel,
+  HostControlsBar,
+  DemocracyPhase,
+  VoteLeader,
+  formatGBP,
+} from './components/DemocracyPanels';
+import {
+  CompactLetterTracker,
+  SessionLeaderboard,
+  StreamChatPanel,
+  LeaderboardEntry,
+  ChatMessage,
+} from './components/LeaderboardChat';
+import { WinnerBanner } from './components/WinnerBanner';
+import { CustomPuzzleModal } from './components/Modals';
 import { ConfettiOverlay } from './components/ConfettiOverlay';
 
-const HIGH_SCORE_STORAGE_KEY = 'grand_wheel_solo_high_score';
+const STARTING_ROUND_POT = 500;
+const MIN_SOLVE_REWARD = 500;
+const AUTO_NEXT_SECONDS = 5;
+const MAX_CHAT_MESSAGES = 60;
 
-function loadSoloHighScore(): number {
-  try {
-    const raw = localStorage.getItem(HIGH_SCORE_STORAGE_KEY);
-    const parsed = raw ? parseInt(raw, 10) : 0;
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
-  } catch {
-    return 0;
-  }
-}
+const SIMULATED_VIEWERS = [
+  'PixelFox',
+  'NeonMoth',
+  'TriviaKing',
+  'LunaStar',
+  'QuizWhiz',
+  'Kestrel99',
+  'Bramble',
+  'EchoWave',
+  'SunnySide',
+  'VelvetOwl',
+  'MintTea',
+  'Cobalt_7',
+  'WaffleCat',
+  'ArcadeJay',
+  'Starling',
+  'CipherMax',
+  'MapleLeaf',
+  'GlitchBee',
+  'NovaDrift',
+  'CloverHQ',
+  'BiscuitUK',
+  'SaffronX',
+  'PebbleRun',
+  'Quasar88',
+];
 
-function saveSoloHighScore(score: number): void {
-  try {
-    localStorage.setItem(HIGH_SCORE_STORAGE_KEY, String(score));
-  } catch {
-    // ignore storage errors
-  }
-}
+const COMMON_LETTERS = ['R', 'S', 'T', 'L', 'N', 'E', 'A', 'O', 'I', 'D', 'C', 'M', 'P', 'H'];
 
-type BannerTone = 'neutral' | 'gold' | 'teal' | 'danger';
-
-interface StatusBanner {
+interface StatusInfo {
   headline: string;
   detail: string;
-  tone: BannerTone;
-}
-
-interface PendingFreeSpin {
-  reason: string;
-  costLifeInSolo: boolean;
+  tone: 'neutral' | 'gold' | 'teal' | 'danger';
 }
 
 export default function App() {
-  const [screen, setScreen] = useState<'START' | 'GAME'>('START');
   const [muted, setMuted] = useState<boolean>(false);
+  const [isPaused, setIsPaused] = useState<boolean>(false);
+  const [voteDuration, setVoteDuration] = useState<number>(10);
+  const [customModalOpen, setCustomModalOpen] = useState<boolean>(false);
 
-  // Game session state
-  const [players, setPlayers] = useState<Player[]>([
-    { id: 0, name: 'Solo Contestant', roundBank: 0, totalScore: 0, freeSpins: 0 },
-  ]);
-  const [activePlayerIndex, setActivePlayerIndex] = useState<number>(0);
+  // Puzzle & round progression
   const [roundNumber, setRoundNumber] = useState<number>(1);
-  const [categoryFilter, setCategoryFilter] = useState<PuzzleCategory | 'ALL'>('ALL');
-  const [usedPuzzleIds, setUsedPuzzleIds] = useState<string[]>([]);
+  const [usedPuzzleIds, setUsedPuzzleIds] = useState<string[]>(() => [
+    PUZZLE_BANK[0].id,
+  ]);
+  const [currentPuzzle, setCurrentPuzzle] = useState<PuzzleItem>(() => {
+    const initial = PUZZLE_BANK[Math.floor(Math.random() * PUZZLE_BANK.length)];
+    return initial;
+  });
 
-  // Solo mode state
-  const [soloLives, setSoloLives] = useState<number>(SOLO_MAX_LIVES);
-  const [soloHighScore, setSoloHighScore] = useState<number>(() => loadSoloHighScore());
-  const [isNewHighScore, setIsNewHighScore] = useState<boolean>(false);
+  // Shared Round Pot & Session Leaderboard
+  const [roundPot, setRoundPot] = useState<number>(STARTING_ROUND_POT);
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
+  const [lastWinnerUsername, setLastWinnerUsername] = useState<string | null>(null);
 
-  // Active puzzle state
-  const [currentPuzzle, setCurrentPuzzle] = useState<PuzzleItem>(PUZZLE_BANK[0]);
+  // Board & voting state
+  const [phase, setPhase] = useState<DemocracyPhase>('PREPARING');
+  const [activeWedge, setActiveWedge] = useState<WheelWedge | null>(null);
   const [guessedLetters, setGuessedLetters] = useState<Set<string>>(() => new Set());
   const [revealedPositions, setRevealedPositions] = useState<Set<string>>(() => new Set());
   const [highlightedPositions, setHighlightedPositions] = useState<Set<string>>(() => new Set());
 
-  // Turn state
-  const [phase, setPhase] = useState<TurnPhase>('CHOOSE_ACTION');
-  const [activeWedge, setActiveWedge] = useState<WheelWedge | null>(null);
-  const [banner, setBanner] = useState<StatusBanner>({
-    headline: 'Ready to Spin',
-    detail: 'Spin the wheel, drag it directly, or solve the puzzle.',
-    tone: 'neutral',
+  // Voting countdown & tally
+  const [voteTimeLeft, setVoteTimeLeft] = useState<number>(10);
+  const [voteCounts, setVoteCounts] = useState<Record<string, number>>({});
+
+  // Status display
+  const [status, setStatus] = useState<StatusInfo>({
+    headline: 'Democracy Mode Live',
+    detail: 'Spinning wheel automatically — type A–Z to vote or full phrase to Instant Solve.',
+    tone: 'gold',
   });
 
-  // Modals & celebration
-  const [solveOpen, setSolveOpen] = useState<boolean>(false);
-  const [customModalOpen, setCustomModalOpen] = useState<boolean>(false);
-  const [pendingStartConfig, setPendingStartConfig] = useState<GameStartConfig | null>(null);
-  const [pendingFreeSpin, setPendingFreeSpin] = useState<PendingFreeSpin | null>(null);
-  const [lastRoundBanked, setLastRoundBanked] = useState<number>(0);
-  const [roundWinner, setRoundWinner] = useState<Player | null>(null);
+  // Winner & 5s auto-next state
+  const [winnerInfo, setWinnerInfo] = useState<{
+    username: string | null;
+    awarded: number;
+  } | null>(null);
+  const [nextCountdown, setNextCountdown] = useState<number>(AUTO_NEXT_SECONDS);
   const [confettiActive, setConfettiActive] = useState<boolean>(false);
 
+  // Chat state
+  const [chatUsername, setChatUsername] = useState<string>('Player1');
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>(() => [
+    {
+      id: 'welcome-1',
+      username: 'Studio',
+      text: 'Welcome to Democracy Mode! Vote single letters (A–Z) during countdowns, or type the full phrase anytime to Instant Solve.',
+      tag: 'system',
+    },
+  ]);
+
+  // Refs for race-free async loop & Instant Solve interruption
   const wheelRef = useRef<SpinningWheelHandle | null>(null);
+  const roundIdRef = useRef<number>(1);
+  const phaseRef = useRef<DemocracyPhase>('PREPARING');
+  const isPausedRef = useRef<boolean>(false);
+  const roundPotRef = useRef<number>(STARTING_ROUND_POT);
+  const currentPuzzleRef = useRef<PuzzleItem>(currentPuzzle);
+  const guessedLettersRef = useRef<Set<string>>(guessedLetters);
+  const revealedPositionsRef = useRef<Set<string>>(revealedPositions);
+  const activeWedgeRef = useRef<WheelWedge | null>(null);
+  const voteDurationRef = useRef<number>(voteDuration);
+  const votesByUserRef = useRef<Map<string, string>>(new Map());
+  const voteCountsRef = useRef<Record<string, number>>({});
+  const voteTimeLeftRef = useRef<number>(10);
   const timersRef = useRef<number[]>([]);
+  const voteIntervalRef = useRef<number | null>(null);
+  const nextRoundIntervalRef = useRef<number | null>(null);
+  const msgCounterRef = useRef<number>(1);
 
-  const isSoloMode = players.length === 1;
-  const activePlayer = players[activePlayerIndex] ?? players[0];
+  // Sync refs with latest state
+  useEffect(() => {
+    phaseRef.current = phase;
+  }, [phase]);
+  useEffect(() => {
+    isPausedRef.current = isPaused;
+  }, [isPaused]);
+  useEffect(() => {
+    roundPotRef.current = roundPot;
+  }, [roundPot]);
+  useEffect(() => {
+    currentPuzzleRef.current = currentPuzzle;
+  }, [currentPuzzle]);
+  useEffect(() => {
+    guessedLettersRef.current = guessedLetters;
+  }, [guessedLetters]);
+  useEffect(() => {
+    revealedPositionsRef.current = revealedPositions;
+  }, [revealedPositions]);
+  useEffect(() => {
+    activeWedgeRef.current = activeWedge;
+  }, [activeWedge]);
+  useEffect(() => {
+    voteDurationRef.current = voteDuration;
+  }, [voteDuration]);
 
-  const clearScheduledTimers = useCallback(() => {
-    timersRef.current.forEach((id) => window.clearTimeout(id));
-    timersRef.current = [];
+  // Keep initial usedPuzzleIds aligned with randomized first puzzle
+  useEffect(() => {
+    setUsedPuzzleIds([currentPuzzle.id]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const scheduleTimer = useCallback((fn: () => void, ms: number) => {
+  const boardLayout = useMemo(
+    () => layoutPuzzleToGrid(currentPuzzle.phrase),
+    [currentPuzzle.phrase]
+  );
+
+  const allLetterKeys = useMemo(() => {
+    const keys: string[] = [];
+    boardLayout.grid.forEach((row, r) => {
+      row.forEach((cell, c) => {
+        if (cell.isLetter) keys.push(`${r}-${c}`);
+      });
+    });
+    return keys;
+  }, [boardLayout.grid]);
+
+  const allLetterKeysRef = useRef<string[]>(allLetterKeys);
+  useEffect(() => {
+    allLetterKeysRef.current = allLetterKeys;
+  }, [allLetterKeys]);
+
+  const boardLayoutRef = useRef(boardLayout);
+  useEffect(() => {
+    boardLayoutRef.current = boardLayout;
+  }, [boardLayout]);
+
+  const pushChat = useCallback(
+    (
+      username: string,
+      text: string,
+      tag?: ChatMessage['tag'],
+      note?: string
+    ) => {
+      const id = `msg-${++msgCounterRef.current}`;
+      setChatMessages((prev) => {
+        const next = [...prev, { id, username, text, tag, note }];
+        return next.length > MAX_CHAT_MESSAGES
+          ? next.slice(next.length - MAX_CHAT_MESSAGES)
+          : next;
+      });
+    },
+    []
+  );
+
+  const clearAllTimers = useCallback(() => {
+    timersRef.current.forEach((id) => window.clearTimeout(id));
+    timersRef.current = [];
+    if (voteIntervalRef.current !== null) {
+      window.clearInterval(voteIntervalRef.current);
+      voteIntervalRef.current = null;
+    }
+    if (nextRoundIntervalRef.current !== null) {
+      window.clearInterval(nextRoundIntervalRef.current);
+      nextRoundIntervalRef.current = null;
+    }
+  }, []);
+
+  const scheduleTimeout = useCallback((fn: () => void, ms: number) => {
     const id = window.setTimeout(fn, ms);
     timersRef.current.push(id);
     return id;
   }, []);
 
   useEffect(() => {
-    return () => clearScheduledTimers();
-  }, [clearScheduledTimers]);
+    return () => clearAllTimers();
+  }, [clearAllTimers]);
 
-  // Compute grid layout for current puzzle
-  const boardLayout = useMemo(
-    () => layoutPuzzleToGrid(currentPuzzle.phrase),
-    [currentPuzzle.phrase]
-  );
+  // Compute live Top-3 Voted Letters
+  const { topThree, totalVotes } = useMemo(() => {
+    const entries = Object.entries(voteCounts).filter(([, c]) => c > 0);
+    const total = entries.reduce((sum, [, c]) => sum + c, 0);
+    entries.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    const leaders: VoteLeader[] = entries.slice(0, 3).map(([letter, count]) => ({
+      letter,
+      count,
+      percent: total > 0 ? (count / total) * 100 : 0,
+    }));
+    return { topThree: leaders, totalVotes: total };
+  }, [voteCounts]);
 
-  // Track remaining unguessed consonants and vowels in the puzzle
-  const { hasRemainingConsonants, hasRemainingVowels, allLetterKeys } = useMemo(() => {
-    const unique = getUniqueLettersInPhrase(currentPuzzle.phrase);
-    let remCons = false;
-    let remVow = false;
-    unique.forEach((ch) => {
-      if (!guessedLetters.has(ch)) {
-        if (isVowel(ch)) remVow = true;
-        else remCons = true;
-      }
-    });
+  // Pick a fresh puzzle from built-in bank
+  const pickFreshPuzzle = useCallback((): PuzzleItem => {
+    let available = PUZZLE_BANK.filter((p) => !usedPuzzleIds.includes(p.id));
+    let nextUsed = [...usedPuzzleIds];
+    if (available.length === 0) {
+      available = PUZZLE_BANK.filter((p) => p.id !== currentPuzzleRef.current.id);
+      nextUsed = [];
+    }
+    const chosen = available[Math.floor(Math.random() * available.length)];
+    nextUsed.push(chosen.id);
+    setUsedPuzzleIds(nextUsed);
+    return chosen;
+  }, [usedPuzzleIds]);
 
-    const keys: string[] = [];
-    boardLayout.grid.forEach((row, r) => {
-      row.forEach((cell, c) => {
-        if (cell.isLetter) {
-          keys.push(`${r}-${c}`);
+  // Schedule an automatic wheel spin if not paused
+  const scheduleAutoSpin = useCallback(
+    (delayMs: number, expectedRoundId: number) => {
+      scheduleTimeout(() => {
+        if (roundIdRef.current !== expectedRoundId) return;
+        if (isPausedRef.current) return;
+        if (phaseRef.current === 'ROUND_WON' || phaseRef.current === 'SPINNING') {
+          return;
         }
-      });
-    });
-
-    return {
-      hasRemainingConsonants: remCons,
-      hasRemainingVowels: remVow,
-      allLetterKeys: keys,
-    };
-  }, [currentPuzzle.phrase, guessedLetters, boardLayout.grid]);
-
-  // Pick a fresh puzzle from the built-in bank
-  const pickNextPuzzle = useCallback(
-    (filter: PuzzleCategory | 'ALL', alreadyUsed: string[]): { puzzle: PuzzleItem; nextUsed: string[] } => {
-      const pool =
-        filter === 'ALL'
-          ? PUZZLE_BANK
-          : PUZZLE_BANK.filter((p) => p.category === filter);
-
-      let available = pool.filter((p) => !alreadyUsed.includes(p.id));
-      let updatedUsed = [...alreadyUsed];
-
-      if (available.length === 0) {
-        // Cycled through all puzzles in category; reset cycle
-        available = pool;
-        updatedUsed = [];
-      }
-
-      const chosen = available[Math.floor(Math.random() * available.length)];
-      updatedUsed.push(chosen.id);
-      return { puzzle: chosen, nextUsed: updatedUsed };
+        wheelRef.current?.spin();
+      }, delayMs);
     },
-    []
+    [scheduleTimeout]
   );
 
-  // Initialize a round with a specific puzzle
-  const startRoundWithPuzzle = useCallback(
-    (
-      puzzle: PuzzleItem,
-      nextRoundNum: number,
-      startingPlayerIdx: number,
-      playerList: Player[]
-    ) => {
-      clearScheduledTimers();
+  // Start a new round with a given puzzle
+  const loadPuzzleRound = useCallback(
+    (puzzle: PuzzleItem, nextRoundNum: number, customAnnouncement?: string) => {
+      wheelRef.current?.stop();
+      clearAllTimers();
+      roundIdRef.current += 1;
+      const myRoundId = roundIdRef.current;
+
+      currentPuzzleRef.current = puzzle;
       setCurrentPuzzle(puzzle);
       setRoundNumber(nextRoundNum);
-      setGuessedLetters(new Set());
-      setRevealedPositions(new Set());
-      setHighlightedPositions(new Set());
+
+      roundPotRef.current = STARTING_ROUND_POT;
+      setRoundPot(STARTING_ROUND_POT);
+
+      const emptySet = new Set<string>();
+      guessedLettersRef.current = emptySet;
+      setGuessedLetters(emptySet);
+      revealedPositionsRef.current = new Set<string>();
+      setRevealedPositions(new Set<string>());
+      setHighlightedPositions(new Set<string>());
+
+      activeWedgeRef.current = null;
       setActiveWedge(null);
-      setPhase('CHOOSE_ACTION');
-      setSolveOpen(false);
-      setPendingFreeSpin(null);
-      setRoundWinner(null);
+
+      votesByUserRef.current = new Map();
+      voteCountsRef.current = {};
+      setVoteCounts({});
+      voteTimeLeftRef.current = voteDurationRef.current;
+      setVoteTimeLeft(voteDurationRef.current);
+
+      setWinnerInfo(null);
       setConfettiActive(false);
-      setIsNewHighScore(false);
-      setActivePlayerIndex(startingPlayerIdx);
+      setNextCountdown(AUTO_NEXT_SECONDS);
 
-      // Reset round banks for all players at the start of a new round
-      setPlayers(playerList.map((p) => ({ ...p, roundBank: 0 })));
-
-      const starterName = playerList[startingPlayerIdx]?.name ?? 'Player 1';
-      setBanner({
-        headline: `${starterName}'s Turn`,
-        detail: 'Spin the wheel or solve the puzzle to begin the round.',
-        tone: 'neutral',
-      });
-    },
-    [clearScheduledTimers]
-  );
-
-  // Start a new game from StartScreen
-  const handleStartGame = useCallback(
-    (config: GameStartConfig, customPuzzle?: PuzzleItem) => {
-      soundEngine.unlock();
-      const freshPlayers: Player[] = config.playerNames.map((name, idx) => ({
-        id: idx,
-        name,
-        roundBank: 0,
-        totalScore: 0,
-        freeSpins: 0,
-      }));
-
-      setCategoryFilter(config.selectedCategory);
-      setSoloLives(SOLO_MAX_LIVES);
-
-      if (customPuzzle) {
-        setUsedPuzzleIds([]);
-        setScreen('GAME');
-        startRoundWithPuzzle(customPuzzle, 1, 0, freshPlayers);
-      } else {
-        const { puzzle, nextUsed } = pickNextPuzzle(config.selectedCategory, []);
-        setUsedPuzzleIds(nextUsed);
-        setScreen('GAME');
-        startRoundWithPuzzle(puzzle, 1, 0, freshPlayers);
-      }
-    },
-    [pickNextPuzzle, startRoundWithPuzzle]
-  );
-
-  // Advance turn (or deduct life in Solo mode)
-  const applyTurnPenalty = useCallback(
-    (reasonText: string, costLifeInSolo: boolean) => {
-      setActiveWedge(null);
-      if (isSoloMode) {
-        if (costLifeInSolo) {
-          setSoloLives((prev) => {
-            const remaining = Math.max(0, prev - 1);
-            if (remaining === 0) {
-              // Reveal entire board & end solo run
-              setRevealedPositions(new Set(allLetterKeys));
-              setPhase('SOLO_GAME_OVER');
-              setBanner({
-                headline: 'Out of Lives',
-                detail: 'The full puzzle has been revealed.',
-                tone: 'danger',
-              });
-            } else {
-              setPhase('CHOOSE_ACTION');
-              setBanner({
-                headline: `${reasonText} · ${remaining} ${remaining === 1 ? 'life' : 'lives'} left`,
-                detail: 'Spin again, buy a vowel, or solve the puzzle.',
-                tone: 'danger',
-              });
-            }
-            return remaining;
-          });
-        } else {
-          setPhase('CHOOSE_ACTION');
-          setBanner({
-            headline: reasonText,
-            detail: 'Round bank reset to £0. Spin again to rebuild!',
-            tone: 'danger',
-          });
-        }
-      } else {
-        const nextIdx = (activePlayerIndex + 1) % players.length;
-        const nextName = players[nextIdx].name;
-        setActivePlayerIndex(nextIdx);
-        setPhase('CHOOSE_ACTION');
-        setBanner({
-          headline: `${reasonText} · ${nextName}'s Turn`,
-          detail: `${nextName}, spin the wheel or solve the puzzle.`,
-          tone: 'neutral',
-        });
-      }
-    },
-    [isSoloMode, allLetterKeys, activePlayerIndex, players]
-  );
-
-  // Trigger round victory celebration
-  const triggerRoundWin = useCallback(
-    (winningPlayerIdx: number, updatedPlayers: Player[]) => {
-      clearScheduledTimers();
-      const winner = updatedPlayers[winningPlayerIdx];
-      const earned = winner.roundBank;
-      const newTotal = winner.totalScore + earned;
-
-      const finalPlayers = updatedPlayers.map((p, idx) =>
-        idx === winningPlayerIdx
-          ? { ...p, totalScore: newTotal, roundBank: 0 }
-          : { ...p, roundBank: 0 }
-      );
-
-      setPlayers(finalPlayers);
-      setRoundWinner(finalPlayers[winningPlayerIdx]);
-      setLastRoundBanked(earned);
-      setRevealedPositions(new Set(allLetterKeys));
-      setHighlightedPositions(new Set());
-      setActiveWedge(null);
-      setSolveOpen(false);
-      setPhase('ROUND_WON');
-      setConfettiActive(true);
-      soundEngine.playVictoryFanfare();
-
-      if (updatedPlayers.length === 1) {
-        // Restore 1 life up to max in Solo mode on round completion
-        setSoloLives((prev) => Math.min(SOLO_MAX_LIVES, prev + 1));
-        if (newTotal > soloHighScore) {
-          setSoloHighScore(newTotal);
-          saveSoloHighScore(newTotal);
-          setIsNewHighScore(true);
-        }
-      }
-
-      setBanner({
-        headline: `${winner.name} Solved the Puzzle!`,
-        detail: `Banked ${formatGBP(earned)} into total score.`,
+      phaseRef.current = 'PREPARING';
+      setPhase('PREPARING');
+      setStatus({
+        headline: customAnnouncement || `Round ${nextRoundNum} · ${puzzle.category}`,
+        detail: isPausedRef.current
+          ? 'Auto-spin is paused. Press Resume Auto or Force Spin.'
+          : 'Auto-spinning wheel in a moment...',
         tone: 'gold',
       });
+
+      pushChat(
+        'Studio',
+        customAnnouncement
+          ? `${customAnnouncement} (${puzzle.category}) — Round Pot starts at ${formatGBP(STARTING_ROUND_POT)}.`
+          : `Round ${nextRoundNum} started: ${puzzle.category} · Round Pot reset to ${formatGBP(STARTING_ROUND_POT)}.`,
+        'system'
+      );
+
+      if (!isPausedRef.current) {
+        scheduleAutoSpin(1200, myRoundId);
+      }
     },
-    [clearScheduledTimers, allLetterKeys, soloHighScore]
+    [clearAllTimers, pushChat, scheduleAutoSpin]
   );
 
-  // Wheel spin lifecycle
-  const canSpin =
-    screen === 'GAME' && phase === 'CHOOSE_ACTION' && hasRemainingConsonants;
+  // Trigger round completion (either Instant Solve by a username, or crowd completed final tile)
+  const triggerRoundComplete = useCallback(
+    (solverUsername: string | null) => {
+      wheelRef.current?.stop();
+      clearAllTimers();
+      const myRoundId = roundIdRef.current;
 
-  const canBuyVowel =
-    screen === 'GAME' &&
-    phase === 'CHOOSE_ACTION' &&
-    activePlayer.roundBank >= VOWEL_COST &&
-    hasRemainingVowels;
+      phaseRef.current = 'ROUND_WON';
+      setPhase('ROUND_WON');
 
-  const canSolve =
-    screen === 'GAME' &&
-    (phase === 'CHOOSE_ACTION' || phase === 'PICK_VOWEL');
+      // Reveal every tile immediately
+      const fullRevealed = new Set(allLetterKeysRef.current);
+      revealedPositionsRef.current = fullRevealed;
+      setRevealedPositions(fullRevealed);
+      setHighlightedPositions(new Set());
 
-  const handleSpinButton = useCallback(() => {
-    if (!canSpin) return;
-    wheelRef.current?.spin();
-  }, [canSpin]);
+      const prize = Math.max(MIN_SOLVE_REWARD, roundPotRef.current);
 
-  const handleWheelSpinStart = useCallback(() => {
+      if (solverUsername) {
+        setLastWinnerUsername(solverUsername);
+        setLeaderboard((prev) => {
+          const idx = prev.findIndex(
+            (e) => e.username.toLowerCase() === solverUsername.toLowerCase()
+          );
+          let next: LeaderboardEntry[];
+          if (idx >= 0) {
+            next = prev.map((e, i) =>
+              i === idx
+                ? { ...e, points: e.points + prize, solves: e.solves + 1 }
+                : e
+            );
+          } else {
+            next = [
+              ...prev,
+              { username: solverUsername, points: prize, solves: 1 },
+            ];
+          }
+          return next.sort(
+            (a, b) => b.points - a.points || b.solves - a.solves
+          );
+        });
+        setWinnerInfo({ username: solverUsername, awarded: prize });
+        setStatus({
+          headline: `Instant Solve by ${solverUsername}!`,
+          detail: `Awarded ${formatGBP(prize)} to the Session Leaderboard.`,
+          tone: 'gold',
+        });
+      } else {
+        setWinnerInfo({ username: null, awarded: 0 });
+        setStatus({
+          headline: 'Board Completed!',
+          detail: 'All letters revealed by democracy vote. Loading next puzzle...',
+          tone: 'teal',
+        });
+      }
+
+      setConfettiActive(true);
+      soundEngine.playVictoryFanfare();
+      setNextCountdown(AUTO_NEXT_SECONDS);
+
+      let secondsLeft = AUTO_NEXT_SECONDS;
+      nextRoundIntervalRef.current = window.setInterval(() => {
+        if (roundIdRef.current !== myRoundId) return;
+        secondsLeft -= 1;
+        setNextCountdown(Math.max(0, secondsLeft));
+        if (secondsLeft <= 0) {
+          if (nextRoundIntervalRef.current !== null) {
+            window.clearInterval(nextRoundIntervalRef.current);
+            nextRoundIntervalRef.current = null;
+          }
+          const nextPuzzle = pickFreshPuzzle();
+          loadPuzzleRound(nextPuzzle, roundNumber + 1);
+        }
+      }, 1000);
+    },
+    [clearAllTimers, pickFreshPuzzle, loadPuzzleRound, roundNumber]
+  );
+
+  // Resolve democracy voting when timer reaches 0
+  const resolveVotingWindow = useCallback(() => {
+    if (phaseRef.current !== 'VOTING') return;
+    if (voteIntervalRef.current !== null) {
+      window.clearInterval(voteIntervalRef.current);
+      voteIntervalRef.current = null;
+    }
+
+    const myRoundId = roundIdRef.current;
+    const counts = voteCountsRef.current;
+    const entries = Object.entries(counts).filter(([, c]) => c > 0);
+
+    if (entries.length === 0) {
+      phaseRef.current = 'PREPARING';
+      setPhase('PREPARING');
+      setStatus({
+        headline: 'No Votes Cast',
+        detail: isPausedRef.current
+          ? 'Paused — resume or force spin to continue.'
+          : 'Re-spinning the wheel...',
+        tone: 'neutral',
+      });
+      pushChat('Studio', 'No votes cast in time — re-spinning wheel.', 'system');
+      if (!isPausedRef.current) {
+        scheduleAutoSpin(1500, myRoundId);
+      }
+      return;
+    }
+
+    // Find max vote count & break ties randomly
+    const maxCount = Math.max(...entries.map(([, c]) => c));
+    const tiedLetters = entries
+      .filter(([, c]) => c === maxCount)
+      .map(([letter]) => letter);
+    const chosen = tiedLetters[Math.floor(Math.random() * tiedLetters.length)];
+    const wasTie = tiedLetters.length > 1;
+
+    // Mark chosen letter as guessed
+    const nextGuessed = new Set(guessedLettersRef.current);
+    nextGuessed.add(chosen);
+    guessedLettersRef.current = nextGuessed;
+    setGuessedLetters(nextGuessed);
+
+    // Find occurrences on the grid
+    const matchingKeys: string[] = [];
+    boardLayoutRef.current.grid.forEach((row, r) => {
+      row.forEach((cell, c) => {
+        if (cell.isLetter && cell.char === chosen) {
+          matchingKeys.push(`${r}-${c}`);
+        }
+      });
+    });
+
+    phaseRef.current = 'REVEALING';
+    setPhase('REVEALING');
+
+    if (matchingKeys.length === 0) {
+      soundEngine.playBuzzer();
+      setStatus({
+        headline: `Vote Locked: "${chosen}" · Not on Board`,
+        detail: wasTie
+          ? `Won random tie-break (${maxCount} votes). Re-spinning shortly...`
+          : `Won with ${maxCount} ${maxCount === 1 ? 'vote' : 'votes'}. Re-spinning shortly...`,
+        tone: 'danger',
+      });
+      pushChat(
+        'Studio',
+        `Democracy picked "${chosen}" (${maxCount} ${maxCount === 1 ? 'vote' : 'votes'}${wasTie ? ', tie-break' : ''}) — Not in puzzle!`,
+        'system'
+      );
+
+      scheduleTimeout(() => {
+        if (roundIdRef.current !== myRoundId) return;
+        if (phaseRef.current === 'ROUND_WON') return;
+        phaseRef.current = 'PREPARING';
+        setPhase('PREPARING');
+        if (!isPausedRef.current) {
+          scheduleAutoSpin(900, myRoundId);
+        }
+      }, 1100);
+      return;
+    }
+
+    // Letter IS in puzzle! Flip matching tiles one-by-one
+    const vowel = isVowel(chosen);
+    const wedgeVal = activeWedgeRef.current?.value ?? 0;
+    const count = matchingKeys.length;
+    const cashEarned = vowel ? 0 : wedgeVal * count;
+
+    setStatus({
+      headline: vowel
+        ? `Vowel "${chosen}" (${count}×) · Revealed (£0 Cash)`
+        : `"${chosen}" (${count}×) · +${formatGBP(cashEarned)} to Pot!`,
+      detail: wasTie
+        ? `Won random tie-break (${maxCount} votes). Flipping tiles...`
+        : `Won with ${maxCount} ${maxCount === 1 ? 'vote' : 'votes'}. Flipping tiles...`,
+      tone: vowel ? 'teal' : 'gold',
+    });
+
+    pushChat(
+      'Studio',
+      vowel
+        ? `Democracy picked vowel "${chosen}" (${count}× revealed, £0 added).`
+        : `Democracy picked "${chosen}" (${count}× found) — +${formatGBP(cashEarned)} added to Round Pot!`,
+      'system'
+    );
+
+    setHighlightedPositions(new Set(matchingKeys));
+
+    matchingKeys.forEach((key, idx) => {
+      scheduleTimeout(() => {
+        if (roundIdRef.current !== myRoundId) return;
+        if (phaseRef.current === 'ROUND_WON') return;
+        soundEngine.playTileChime(idx);
+        setRevealedPositions((prev) => {
+          const next = new Set(prev);
+          next.add(key);
+          revealedPositionsRef.current = next;
+          return next;
+        });
+        setHighlightedPositions((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      }, 160 + idx * 240);
+    });
+
+    const revealDoneMs = 160 + matchingKeys.length * 240 + 260;
+    scheduleTimeout(() => {
+      if (roundIdRef.current !== myRoundId) return;
+      if (phaseRef.current === 'ROUND_WON') return;
+
+      if (cashEarned > 0) {
+        const nextPot = roundPotRef.current + cashEarned;
+        roundPotRef.current = nextPot;
+        setRoundPot(nextPot);
+      }
+
+      // Check if every letter on the board is now revealed
+      const allDone = allLetterKeysRef.current.every((k) =>
+        revealedPositionsRef.current.has(k)
+      );
+      if (allDone) {
+        triggerRoundComplete(null);
+      } else {
+        phaseRef.current = 'PREPARING';
+        setPhase('PREPARING');
+        if (!isPausedRef.current) {
+          scheduleAutoSpin(1300, myRoundId);
+        }
+      }
+    }, revealDoneMs);
+  }, [pushChat, scheduleAutoSpin, scheduleTimeout, triggerRoundComplete]);
+
+  // Start the live voting countdown interval
+  const startVotingCountdown = useCallback(
+    (wedge: WheelWedge) => {
+      const myRoundId = roundIdRef.current;
+      votesByUserRef.current = new Map();
+      voteCountsRef.current = {};
+      setVoteCounts({});
+
+      const initialSecs = voteDurationRef.current;
+      voteTimeLeftRef.current = initialSecs;
+      setVoteTimeLeft(initialSecs);
+
+      phaseRef.current = 'VOTING';
+      setPhase('VOTING');
+
+      setStatus({
+        headline: `Vote Now · ${wedge.label} per Consonant`,
+        detail: 'Type A–Z in chat (1 vote per username). Vowels reveal for £0.',
+        tone: 'teal',
+      });
+
+      if (voteIntervalRef.current !== null) {
+        window.clearInterval(voteIntervalRef.current);
+      }
+
+      voteIntervalRef.current = window.setInterval(() => {
+        if (roundIdRef.current !== myRoundId) return;
+        if (phaseRef.current !== 'VOTING') return;
+        if (isPausedRef.current) return; // Pause freezes countdown cleanly
+
+        const next = Math.max(
+          0,
+          Math.round((voteTimeLeftRef.current - 0.1) * 10) / 10
+        );
+        voteTimeLeftRef.current = next;
+        setVoteTimeLeft(next);
+
+        if (next <= 0) {
+          resolveVotingWindow();
+        }
+      }, 100);
+    },
+    [resolveVotingWindow]
+  );
+
+  // Wheel callbacks
+  const handleSpinStart = useCallback(() => {
+    phaseRef.current = 'SPINNING';
     setPhase('SPINNING');
+    activeWedgeRef.current = null;
     setActiveWedge(null);
-    setBanner({
-      headline: `${activePlayer.name} is Spinning...`,
-      detail: 'Good luck!',
+    setStatus({
+      headline: 'Wheel Is Spinning...',
+      detail: 'Know the answer? Type the full phrase in chat for an Instant Solve!',
       tone: 'gold',
     });
-  }, [activePlayer.name]);
+  }, []);
 
-  const handleWheelSpinComplete = useCallback(
+  const handleSpinComplete = useCallback(
     (wedge: WheelWedge) => {
+      if (phaseRef.current === 'ROUND_WON') return;
+      const myRoundId = roundIdRef.current;
+
+      activeWedgeRef.current = wedge;
       setActiveWedge(wedge);
 
       if (wedge.type === 'bankrupt') {
         soundEngine.playBankrupt();
-        // Reset active player's round bank to £0
-        setPlayers((prev) =>
-          prev.map((p, idx) =>
-            idx === activePlayerIndex ? { ...p, roundBank: 0 } : p
-          )
+        roundPotRef.current = 0;
+        setRoundPot(0);
+        phaseRef.current = 'WEDGE_NOTICE';
+        setPhase('WEDGE_NOTICE');
+        setStatus({
+          headline: 'BANKRUPT!',
+          detail: 'Shared Round Pot reset to £0. Re-spinning in 2 seconds...',
+          tone: 'danger',
+        });
+        pushChat(
+          'Studio',
+          'Wheel landed on BANKRUPT! Round Pot reset to £0. Re-spinning in 2s.',
+          'system'
         );
-
-        if (activePlayer.freeSpins > 0 && !isSoloMode) {
-          setPendingFreeSpin({
-            reason: 'You landed on BANKRUPT (round bank reset to £0).',
-            costLifeInSolo: false,
-          });
-          setPhase('FREE_SPIN_PROMPT');
-        } else {
-          setBanner({
-            headline: 'BANKRUPT!',
-            detail: `${activePlayer.name} loses their round bank.`,
-            tone: 'danger',
-          });
-          scheduleTimer(() => {
-            applyTurnPenalty('BANKRUPT', false);
-          }, 900);
-        }
+        scheduleAutoSpin(2000, myRoundId);
         return;
       }
 
       if (wedge.type === 'lose_turn') {
         soundEngine.playLoseTurn();
-        if (activePlayer.freeSpins > 0) {
-          setPendingFreeSpin({
-            reason: 'You landed on LOSE A TURN.',
-            costLifeInSolo: true,
-          });
-          setPhase('FREE_SPIN_PROMPT');
-        } else {
-          setBanner({
-            headline: 'LOSE A TURN',
-            detail: isSoloMode
-              ? 'Tough break — 1 life lost.'
-              : `${activePlayer.name}'s turn ends.`,
-            tone: 'danger',
-          });
-          scheduleTimer(() => {
-            applyTurnPenalty('Lose a Turn', true);
-          }, 850);
-        }
+        phaseRef.current = 'WEDGE_NOTICE';
+        setPhase('WEDGE_NOTICE');
+        setStatus({
+          headline: 'LOSE A TURN',
+          detail: 'Voting window skipped. Re-spinning shortly...',
+          tone: 'neutral',
+        });
+        pushChat(
+          'Studio',
+          'Wheel landed on LOSE A TURN — skipping vote and re-spinning.',
+          'system'
+        );
+        scheduleAutoSpin(1800, myRoundId);
         return;
       }
 
       if (wedge.type === 'free_spin') {
         soundEngine.playFreeSpin();
-        setPlayers((prev) =>
-          prev.map((p, idx) =>
-            idx === activePlayerIndex
-              ? { ...p, freeSpins: p.freeSpins + 1 }
-              : p
-          )
-        );
-        setPhase('CHOOSE_ACTION');
-        setBanner({
-          headline: 'FREE SPIN Earned!',
-          detail: `${activePlayer.name} collected a Free Spin token. Spin again!`,
+        const bonusPot = roundPotRef.current + 500;
+        roundPotRef.current = bonusPot;
+        setRoundPot(bonusPot);
+        phaseRef.current = 'WEDGE_NOTICE';
+        setPhase('WEDGE_NOTICE');
+        setStatus({
+          headline: 'FREE SPIN BONUS · +£500!',
+          detail: 'Bonus cash added to the Round Pot! Re-spinning...',
           tone: 'teal',
         });
+        pushChat(
+          'Studio',
+          'Wheel landed on FREE SPIN! +£500 bonus added to the Round Pot.',
+          'system'
+        );
+        scheduleAutoSpin(1800, myRoundId);
         return;
       }
 
-      // Cash wedge
+      // Cash wedge -> Start Voting Countdown
       if (wedge.isTopValue) {
         soundEngine.playFreeSpin();
       }
-      setPhase('PICK_CONSONANT');
-      setBanner({
-        headline: `${wedge.label} per Consonant`,
-        detail: `${activePlayer.name}, pick any available consonant.`,
-        tone: 'gold',
-      });
+      startVotingCountdown(wedge);
     },
-    [
-      activePlayerIndex,
-      activePlayer.freeSpins,
-      activePlayer.name,
-      isSoloMode,
-      scheduleTimer,
-      applyTurnPenalty,
-    ]
+    [pushChat, scheduleAutoSpin, startVotingCountdown]
   );
 
-  // Handle letter pick (consonant after spin OR vowel after Buy a Vowel)
-  const handleSelectLetter = useCallback(
-    (rawLetter: string) => {
-      const letter = rawLetter.toUpperCase();
-      if (guessedLetters.has(letter)) return;
-      if (phase !== 'PICK_CONSONANT' && phase !== 'PICK_VOWEL') return;
+  // Kick off the very first automated spin shortly after mount
+  useEffect(() => {
+    const firstRoundId = roundIdRef.current;
+    const id = window.setTimeout(() => {
+      if (
+        roundIdRef.current === firstRoundId &&
+        !isPausedRef.current &&
+        phaseRef.current === 'PREPARING'
+      ) {
+        wheelRef.current?.spin();
+      }
+    }, 900);
+    return () => window.clearTimeout(id);
+  }, []);
 
-      const isBuyingVowel = phase === 'PICK_VOWEL';
-      if (isBuyingVowel && !isVowel(letter)) return;
-      if (!isBuyingVowel && isVowel(letter)) return;
-
+  // Process any chat message (Instant Solve ALWAYS checked first, then single-letter democracy vote)
+  const handleChatMessage = useCallback(
+    (rawUsername: string, rawText: string) => {
       soundEngine.unlock();
+      const username = rawUsername.trim() || 'Viewer1';
+      const trimmed = rawText.trim();
+      if (!trimmed) return;
 
-      // Mark letter as guessed
-      const nextGuessed = new Set(guessedLetters);
-      nextGuessed.add(letter);
-      setGuessedLetters(nextGuessed);
-
-      // Deduct vowel cost immediately if buying vowel
-      let workingPlayers = players;
-      if (isBuyingVowel) {
-        workingPlayers = players.map((p, idx) =>
-          idx === activePlayerIndex
-            ? { ...p, roundBank: Math.max(0, p.roundBank - VOWEL_COST) }
-            : p
-        );
-        setPlayers(workingPlayers);
+      // 1. Instant Solve check — active at ANY point during the round (even spinning/voting/revealing)
+      if (phaseRef.current !== 'ROUND_WON') {
+        const normalizedMsg = normalizeForSolve(trimmed);
+        const normalizedTarget = normalizeForSolve(currentPuzzleRef.current.phrase);
+        if (normalizedMsg.length > 0 && normalizedMsg === normalizedTarget) {
+          pushChat(username, trimmed.toUpperCase(), 'solve', 'INSTANT SOLVE!');
+          triggerRoundComplete(username);
+          return;
+        }
       }
 
-      // Find all matching cells in board order (left-to-right, top-to-bottom)
-      const matchingKeys: string[] = [];
-      boardLayout.grid.forEach((row, r) => {
-        row.forEach((cell, c) => {
-          if (cell.isLetter && cell.char === letter) {
-            matchingKeys.push(`${r}-${c}`);
-          }
-        });
-      });
+      // 2. Single-letter democracy vote (during VOTING phase)
+      if (phaseRef.current === 'VOTING' && /^[a-zA-Z]$/.test(trimmed)) {
+        const letter = trimmed.toUpperCase();
+        const userKey = username.toLowerCase();
 
-      if (matchingKeys.length === 0) {
-        // Wrong letter guess
-        soundEngine.playBuzzer();
-        const currentP = workingPlayers[activePlayerIndex];
-        if (currentP.freeSpins > 0) {
-          setPendingFreeSpin({
-            reason: `There is no "${letter}" in the puzzle.`,
-            costLifeInSolo: true,
-          });
-          setPhase('FREE_SPIN_PROMPT');
-        } else {
-          setPhase('REVEALING');
-          setBanner({
-            headline: `No "${letter}" on the Board`,
-            detail: isSoloMode ? 'Wrong guess — 1 life lost.' : 'Passing turn...',
-            tone: 'danger',
-          });
-          scheduleTimer(() => {
-            applyTurnPenalty(`No "${letter}"`, true);
-          }, 750);
+        if (guessedLettersRef.current.has(letter)) {
+          pushChat(username, letter, 'duplicate', 'Already revealed');
+          return;
         }
+
+        if (votesByUserRef.current.has(userKey)) {
+          pushChat(username, letter, 'duplicate', '1 vote/window');
+          return;
+        }
+
+        votesByUserRef.current.set(userKey, letter);
+        const nextCounts = {
+          ...voteCountsRef.current,
+          [letter]: (voteCountsRef.current[letter] || 0) + 1,
+        };
+        voteCountsRef.current = nextCounts;
+        setVoteCounts(nextCounts);
+        pushChat(username, letter, 'vote', `Vote · ${letter}`);
         return;
       }
 
-      // Matching letter found! Staggered highlight + 3D tile flip sequence
-      setPhase('REVEALING');
-      const count = matchingKeys.length;
-      const earned =
-        !isBuyingVowel && activeWedge ? activeWedge.value * count : 0;
-
-      setBanner({
-        headline:
-          count === 1
-            ? `1 "${letter}" Found!${earned > 0 ? ` +${formatGBP(earned)}` : ''}`
-            : `${count} "${letter}"s Found!${earned > 0 ? ` +${formatGBP(earned)}` : ''}`,
-        detail: 'Revealing tiles on the board...',
-        tone: isBuyingVowel ? 'teal' : 'gold',
-      });
-
-      // Highlight matching tiles first
-      setHighlightedPositions(new Set(matchingKeys));
-
-      matchingKeys.forEach((key, index) => {
-        scheduleTimer(() => {
-          soundEngine.playTileChime(index);
-          setRevealedPositions((prev) => {
-            const next = new Set(prev);
-            next.add(key);
-            return next;
-          });
-          setHighlightedPositions((prev) => {
-            const next = new Set(prev);
-            next.delete(key);
-            return next;
-          });
-        }, 180 + index * 260);
-      });
-
-      const finishDelay = 180 + matchingKeys.length * 260 + 260;
-      scheduleTimer(() => {
-        let updatedPlayers = workingPlayers;
-        if (earned > 0) {
-          updatedPlayers = workingPlayers.map((p, idx) =>
-            idx === activePlayerIndex
-              ? { ...p, roundBank: p.roundBank + earned }
-              : p
-          );
-          setPlayers(updatedPlayers);
-        }
-
-        // Check if every letter on the board is now revealed
-        const nextRevealed = new Set(revealedPositions);
-        matchingKeys.forEach((k) => nextRevealed.add(k));
-        const allSolved = allLetterKeys.every((k) => nextRevealed.has(k));
-
-        if (allSolved) {
-          triggerRoundWin(activePlayerIndex, updatedPlayers);
-        } else {
-          // Check if consonants are exhausted after this reveal
-          const unique = getUniqueLettersInPhrase(currentPuzzle.phrase);
-          let consLeft = false;
-          unique.forEach((ch) => {
-            if (!isVowel(ch) && !nextGuessed.has(ch)) consLeft = true;
-          });
-
-          setPhase('CHOOSE_ACTION');
-          setBanner({
-            headline: `${updatedPlayers[activePlayerIndex].name} Keeps Their Turn`,
-            detail: !consLeft
-              ? 'All consonants revealed — Buy a Vowel or Solve the puzzle!'
-              : 'Spin again, buy a vowel, or solve the puzzle.',
-            tone: 'neutral',
-          });
-        }
-      }, finishDelay);
+      // 3. Regular chat message
+      pushChat(username, trimmed);
     },
-    [
-      guessedLetters,
-      phase,
-      players,
-      activePlayerIndex,
-      boardLayout.grid,
-      activeWedge,
-      isSoloMode,
-      scheduleTimer,
-      applyTurnPenalty,
-      revealedPositions,
-      allLetterKeys,
-      triggerRoundWin,
-      currentPuzzle.phrase,
-    ]
+    [pushChat, triggerRoundComplete]
   );
 
-  // Handle Solve submission
-  const handleSubmitSolve = useCallback(
-    (guess: string) => {
-      soundEngine.unlock();
-      const normalizedGuess = normalizeForSolve(guess);
-      const normalizedAnswer = normalizeForSolve(currentPuzzle.phrase);
+  // Quick-click a letter on the A-Z tracker to vote as the current chatUsername
+  const handleQuickVote = useCallback(
+    (letter: string) => {
+      if (phaseRef.current !== 'VOTING') return;
+      handleChatMessage(chatUsername, letter);
+    },
+    [chatUsername, handleChatMessage]
+  );
 
-      if (normalizedGuess === normalizedAnswer) {
-        triggerRoundWin(activePlayerIndex, players);
-      } else {
-        soundEngine.playBuzzer();
-        setSolveOpen(false);
-        if (activePlayer.freeSpins > 0) {
-          setPendingFreeSpin({
-            reason: `"${guess.toUpperCase()}" was not correct.`,
-            costLifeInSolo: true,
-          });
-          setPhase('FREE_SPIN_PROMPT');
-        } else {
-          applyTurnPenalty('Incorrect Solve', true);
+  // Simulate Burst of Votes (10-14 unique viewers voting on unused letters)
+  const handleSimulateBurst = useCallback(() => {
+    if (phaseRef.current !== 'VOTING') return;
+    soundEngine.unlock();
+
+    const myRoundId = roundIdRef.current;
+    const allAlpha: string[] = [...CONSONANTS, ...VOWELS];
+    const unused = allAlpha.filter((l) => !guessedLettersRef.current.has(l));
+    if (unused.length === 0) return;
+
+    // Available simulated viewers who haven't voted yet in this window
+    const availableViewers = SIMULATED_VIEWERS.filter(
+      (name) => !votesByUserRef.current.has(name.toLowerCase())
+    );
+    if (availableViewers.length === 0) return;
+
+    // Shuffle available viewers and pick 10-14
+    const shuffledViewers = [...availableViewers].sort(() => Math.random() - 0.5);
+    const burstSize = Math.min(
+      shuffledViewers.length,
+      10 + Math.floor(Math.random() * 5)
+    );
+    const chosenViewers = shuffledViewers.slice(0, burstSize);
+
+    // Pick 3-4 realistic candidate letters (mix of puzzle letters & common letters) so top-3 chart looks lively
+    const puzzleLetters = Array.from(
+      getUniqueLettersInPhrase(currentPuzzleRef.current.phrase)
+    ).filter((l) => !guessedLettersRef.current.has(l));
+    const commonUnused = COMMON_LETTERS.filter((l) => unused.includes(l));
+
+    const candidates: string[] = [];
+    const pickUnique = (pool: string[]) => {
+      const filtered = pool.filter((l) => !candidates.includes(l));
+      if (filtered.length === 0) return;
+      candidates.push(filtered[Math.floor(Math.random() * filtered.length)]);
+    };
+
+    pickUnique(puzzleLetters);
+    pickUnique(puzzleLetters);
+    pickUnique(commonUnused);
+    pickUnique(unused);
+    if (candidates.length === 0) {
+      candidates.push(unused[Math.floor(Math.random() * unused.length)]);
+    }
+
+    // Weight votes toward first 2 candidates for an exciting 1st vs 2nd vs 3rd race
+    chosenViewers.forEach((viewer, idx) => {
+      const delay = 40 + idx * 45 + Math.floor(Math.random() * 40);
+      scheduleTimeout(() => {
+        if (roundIdRef.current !== myRoundId) return;
+        if (phaseRef.current !== 'VOTING') return;
+
+        const r = Math.random();
+        let pick: string;
+        if (r < 0.42 && candidates[0]) pick = candidates[0];
+        else if (r < 0.72 && candidates[1]) pick = candidates[1];
+        else if (r < 0.9 && candidates[2]) pick = candidates[2];
+        else pick = candidates[candidates.length - 1];
+
+        handleChatMessage(viewer, pick);
+      }, delay);
+    });
+  }, [handleChatMessage, scheduleTimeout]);
+
+  // Host Controls Handlers
+  const handleTogglePause = useCallback(() => {
+    setIsPaused((prev) => {
+      const next = !prev;
+      isPausedRef.current = next;
+      if (!next) {
+        // Resuming: if we're idle in PREPARING or WEDGE_NOTICE, trigger next spin!
+        if (
+          phaseRef.current === 'PREPARING' ||
+          phaseRef.current === 'WEDGE_NOTICE'
+        ) {
+          scheduleAutoSpin(500, roundIdRef.current);
         }
       }
-    },
-    [
-      currentPuzzle.phrase,
-      triggerRoundWin,
-      activePlayerIndex,
-      players,
-      activePlayer.freeSpins,
-      applyTurnPenalty,
-    ]
-  );
-
-  // Free Spin modal handlers
-  const handleUseFreeSpin = useCallback(() => {
-    soundEngine.playFreeSpin();
-    setPlayers((prev) =>
-      prev.map((p, idx) =>
-        idx === activePlayerIndex
-          ? { ...p, freeSpins: Math.max(0, p.freeSpins - 1) }
-          : p
-      )
-    );
-    setPendingFreeSpin(null);
-    setPhase('CHOOSE_ACTION');
-    setBanner({
-      headline: `Free Spin Used · ${activePlayer.name} Keeps Turn`,
-      detail: 'Spin the wheel, buy a vowel, or solve the puzzle.',
-      tone: 'teal',
+      return next;
     });
-  }, [activePlayerIndex, activePlayer.name]);
+  }, [scheduleAutoSpin]);
 
-  const handleDeclineFreeSpin = useCallback(() => {
-    const info = pendingFreeSpin;
-    setPendingFreeSpin(null);
-    applyTurnPenalty('Turn Passed', info?.costLifeInSolo ?? true);
-  }, [pendingFreeSpin, applyTurnPenalty]);
+  const handleForceSpin = useCallback(() => {
+    if (phaseRef.current === 'ROUND_WON' || phaseRef.current === 'REVEALING') {
+      return;
+    }
+    soundEngine.unlock();
+    clearAllTimers();
+    votesByUserRef.current = new Map();
+    voteCountsRef.current = {};
+    setVoteCounts({});
+    wheelRef.current?.spin();
+  }, [clearAllTimers]);
 
-  // Next round handler
-  const handleNextRound = useCallback(() => {
-    const { puzzle, nextUsed } = pickNextPuzzle(categoryFilter, usedPuzzleIds);
-    setUsedPuzzleIds(nextUsed);
-    const nextStarter = isSoloMode ? 0 : roundNumber % players.length;
-    startRoundWithPuzzle(puzzle, roundNumber + 1, nextStarter, players);
-  }, [
-    pickNextPuzzle,
-    categoryFilter,
-    usedPuzzleIds,
-    isSoloMode,
-    roundNumber,
-    players,
-    startRoundWithPuzzle,
-  ]);
+  const handleSkipPuzzle = useCallback(() => {
+    soundEngine.unlock();
+    const nextPuzzle = pickFreshPuzzle();
+    loadPuzzleRound(nextPuzzle, roundNumber + 1);
+  }, [pickFreshPuzzle, loadPuzzleRound, roundNumber]);
 
-  // Solo Play Again handler
-  const handlePlayAgainSolo = useCallback(() => {
-    const resetPlayers = players.map((p) => ({
-      ...p,
-      roundBank: 0,
-      totalScore: 0,
-      freeSpins: 0,
-    }));
-    setSoloLives(SOLO_MAX_LIVES);
-    const { puzzle, nextUsed } = pickNextPuzzle(categoryFilter, usedPuzzleIds);
-    setUsedPuzzleIds(nextUsed);
-    startRoundWithPuzzle(puzzle, 1, 0, resetPlayers);
-  }, [players, pickNextPuzzle, categoryFilter, usedPuzzleIds, startRoundWithPuzzle]);
+  const handleVoteDurationChange = useCallback((seconds: number) => {
+    const clamped = Math.max(5, Math.min(20, seconds));
+    setVoteDuration(clamped);
+    voteDurationRef.current = clamped;
+    if (phaseRef.current !== 'VOTING') {
+      setVoteTimeLeft(clamped);
+      voteTimeLeftRef.current = clamped;
+    } else if (voteTimeLeftRef.current > clamped) {
+      setVoteTimeLeft(clamped);
+      voteTimeLeftRef.current = clamped;
+    }
+  }, []);
 
-  // Custom puzzle loader
+  const handleResetLeaderboard = useCallback(() => {
+    setLeaderboard([]);
+    setLastWinnerUsername(null);
+    pushChat('Studio', 'Session Leaderboard was reset by the host.', 'system');
+  }, [pushChat]);
+
   const handleLoadCustomPuzzle = useCallback(
     (category: string, phrase: string) => {
       const customItem: PuzzleItem = {
@@ -717,29 +928,11 @@ export default function App() {
         phrase,
       };
       setCustomModalOpen(false);
-
-      if (screen === 'START' && pendingStartConfig) {
-        const cfg = pendingStartConfig;
-        setPendingStartConfig(null);
-        handleStartGame(cfg, customItem);
-      } else {
-        const nextRoundNum = phase === 'ROUND_WON' ? roundNumber + 1 : roundNumber;
-        startRoundWithPuzzle(customItem, nextRoundNum, activePlayerIndex, players);
-      }
+      loadPuzzleRound(customItem, roundNumber + 1, 'Custom Host Puzzle Loaded');
     },
-    [
-      screen,
-      pendingStartConfig,
-      handleStartGame,
-      phase,
-      roundNumber,
-      startRoundWithPuzzle,
-      activePlayerIndex,
-      players,
-    ]
+    [loadPuzzleRound, roundNumber]
   );
 
-  // Mute toggle
   const toggleMute = useCallback(() => {
     setMuted((prev) => {
       const next = !prev;
@@ -748,120 +941,33 @@ export default function App() {
     });
   }, []);
 
-  // Physical keyboard shortcuts
-  useEffect(() => {
-    if (screen !== 'GAME' || solveOpen || customModalOpen || pendingFreeSpin) {
-      return;
-    }
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')
-      ) {
-        return;
-      }
-
-      if (e.code === 'Space' && canSpin) {
-        e.preventDefault();
-        wheelRef.current?.spin();
-        return;
-      }
-
-      if (e.key === 'Escape' && phase === 'PICK_VOWEL') {
-        setPhase('CHOOSE_ACTION');
-        setBanner({
-          headline: `${activePlayer.name}'s Turn`,
-          detail: 'Spin the wheel, buy a vowel, or solve the puzzle.',
-          tone: 'neutral',
-        });
-        return;
-      }
-
-      if (
-        (phase === 'PICK_CONSONANT' || phase === 'PICK_VOWEL') &&
-        /^[a-zA-Z]$/.test(e.key)
-      ) {
-        const upper = e.key.toUpperCase();
-        if (phase === 'PICK_CONSONANT' && !isVowel(upper)) {
-          handleSelectLetter(upper);
-        } else if (phase === 'PICK_VOWEL' && isVowel(upper)) {
-          handleSelectLetter(upper);
-        }
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    screen,
-    solveOpen,
-    customModalOpen,
-    pendingFreeSpin,
-    canSpin,
-    phase,
-    activePlayer.name,
-    handleSelectLetter,
-  ]);
-
-  const bannerColors: Record<BannerTone, string> = {
-    neutral: 'bg-[#0B1734]/95 border-[#223A6B] text-white',
-    gold: 'bg-[#172854]/95 border-[#F5B942]/80 text-[#FFE08A]',
-    teal: 'bg-[#0B2640]/95 border-[#2DD4BF]/75 text-[#5EEAD4]',
-    danger: 'bg-[#2A1026]/95 border-[#F43F5E]/75 text-[#FDA4AF]',
-  };
-
   return (
     <div className="min-h-dvh lg:h-dvh lg:overflow-hidden studio-stage-bg flex flex-col">
-      {/* Top Broadcast Bar (Clean 3-Zone Header) */}
+      {/* Top Broadcast Header (Clean 3-Zone Bar) */}
       <header className="h-13 shrink-0 border-b border-[#182B54] bg-[#050C1E]/85 backdrop-blur-sm px-4 lg:px-6">
         <div className="h-full max-w-[1440px] mx-auto flex items-center justify-between gap-4">
           {/* Zone 1: Brand Wordmark */}
-          <button
-            type="button"
-            onClick={() => {
-              clearScheduledTimers();
-              setScreen('START');
-            }}
-            className="text-xl sm:text-2xl font-bold tracking-[0.08em] uppercase text-transparent bg-clip-text bg-gradient-to-b from-[#FFF3C4] to-[#E5A920] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FFE08A] rounded"
+          <div
+            className="text-xl sm:text-2xl font-bold tracking-[0.08em] uppercase text-transparent bg-clip-text bg-gradient-to-b from-[#FFF3C4] to-[#E5A920] whitespace-nowrap shrink-0 select-none"
             style={{ fontFamily: 'var(--font-display)' }}
           >
             Grand Wheel
-          </button>
+          </div>
 
-          {/* Zone 2: Clean Contextual Nav Actions */}
-          {screen === 'GAME' ? (
-            <nav className="flex items-center gap-4 sm:gap-6 text-xs sm:text-sm font-medium text-[#9DB2D6]">
-              <span className="hidden sm:inline whitespace-nowrap shrink-0 text-[#CBD5E1]">
-                Round {roundNumber} · {currentPuzzle.category}
-              </span>
-              <button
-                type="button"
-                onClick={() => setCustomModalOpen(true)}
-                className="inline-flex items-center gap-1.5 hover:text-[#FFE08A] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <SlidersHorizontal className="w-3.5 h-3.5" />
-                <span>Host Puzzle</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  clearScheduledTimers();
-                  setScreen('START');
-                }}
-                className="inline-flex items-center gap-1.5 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>New Game</span>
-              </button>
-            </nav>
-          ) : (
-            <div className="hidden sm:block text-xs text-[#8FA5CC] whitespace-nowrap">
-              46 Built-in Puzzles · 5 Categories · Custom Host Mode
-            </div>
-          )}
+          {/* Zone 2: Clean Round Context + Host Custom Puzzle Trigger */}
+          <nav className="flex items-center gap-4 sm:gap-6 text-xs sm:text-sm font-medium text-[#9DB2D6]">
+            <span className="hidden sm:inline whitespace-nowrap shrink-0 text-[#CBD5E1]">
+              Round {roundNumber} · Democracy Mode · {currentPuzzle.category}
+            </span>
+            <button
+              type="button"
+              onClick={() => setCustomModalOpen(true)}
+              className="inline-flex items-center gap-1.5 hover:text-[#FFE08A] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>Host Puzzle</span>
+            </button>
+          </nav>
 
           {/* Zone 3: Sound Mute / Unmute Toggle */}
           <div className="shrink-0">
@@ -887,165 +993,111 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Content */}
-      {screen === 'START' ? (
-        <StartScreen
-          soloHighScore={soloHighScore}
-          onStartGame={(cfg) => handleStartGame(cfg)}
-          onOpenCustomPuzzle={(cfg) => {
-            setPendingStartConfig(cfg);
-            setCustomModalOpen(true);
-          }}
-        />
-      ) : (
-        <main className="flex-1 min-h-0 w-full max-w-[1440px] mx-auto px-3 sm:px-5 lg:px-6 py-3 lg:py-4 grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-6 items-stretch">
-          {/* LEFT STAGE COLUMN: Interactive 24-Wedge Wheel + Turn Banner + Action Buttons */}
-          <section className="lg:col-span-5 flex flex-col items-center justify-between gap-2.5 min-h-0 order-2 lg:order-1">
-            {/* Spinning Wheel Canvas */}
-            <SpinningWheel
-              ref={wheelRef}
-              canSpin={canSpin}
-              onSpinStart={handleWheelSpinStart}
-              onSpinComplete={handleWheelSpinComplete}
+      {/* Main Single-Viewport Broadcast Studio Grid */}
+      <main className="flex-1 min-h-0 w-full max-w-[1440px] mx-auto px-3 sm:px-5 lg:px-6 py-2.5 lg:py-3 grid grid-cols-1 lg:grid-cols-12 gap-3.5 lg:gap-5 items-stretch">
+        {/* LEFT COLUMN (5 cols): Shared Round Pot + 24-Wedge Wheel + Live Voting Chart + Host Controls */}
+        <section className="lg:col-span-5 flex flex-col justify-between gap-2.5 min-h-0 order-2 lg:order-1">
+          <RoundPotBar
+            roundPot={roundPot}
+            activeWedge={activeWedge}
+            phase={phase}
+            isPaused={isPaused}
+          />
+
+          <SpinningWheel
+            ref={wheelRef}
+            canSpin={phase === 'PREPARING' || phase === 'WEDGE_NOTICE'}
+            onSpinStart={handleSpinStart}
+            onSpinComplete={handleSpinComplete}
+            autoMode
+          />
+
+          <VotingChartPanel
+            phase={phase}
+            voteTimeLeft={voteTimeLeft}
+            voteDuration={voteDuration}
+            topThree={topThree}
+            totalVotes={totalVotes}
+            statusHeadline={status.headline}
+            statusDetail={status.detail}
+            statusTone={status.tone}
+            isPaused={isPaused}
+          />
+
+          <HostControlsBar
+            isPaused={isPaused}
+            voteDuration={voteDuration}
+            canForceSpin={phase !== 'ROUND_WON' && phase !== 'REVEALING'}
+            hasLeaderboardEntries={leaderboard.length > 0}
+            onTogglePause={handleTogglePause}
+            onForceSpin={handleForceSpin}
+            onSkipPuzzle={handleSkipPuzzle}
+            onVoteDurationChange={handleVoteDurationChange}
+            onResetLeaderboard={handleResetLeaderboard}
+          />
+        </section>
+
+        {/* RIGHT COLUMN (7 cols): Puzzle Board + A–Z Tracker + Leaderboard & Live Stream Chat */}
+        <section className="lg:col-span-7 flex flex-col gap-2.5 min-h-0 order-1 lg:order-2">
+          {/* 4-Row Game Show Puzzle Board + Category Banner */}
+          <div className="shrink-0">
+            <PuzzleBoard
+              grid={boardLayout.grid}
+              category={currentPuzzle.category}
+              revealedPositions={revealedPositions}
+              highlightedPositions={highlightedPositions}
             />
+          </div>
 
-            {/* Status Readout + Primary Action Controls */}
-            <div className="w-full max-w-md space-y-2.5 shrink-0">
-              {/* Live Stage Readout Banner */}
-              <div
-                aria-live="polite"
-                className={`w-full rounded-xl border px-3.5 py-2.5 text-center transition-colors duration-200 ${bannerColors[banner.tone]}`}
-              >
-                <div
-                  className="text-base sm:text-lg font-bold tracking-wide uppercase leading-tight truncate"
-                  style={{ fontFamily: 'var(--font-display)' }}
-                >
-                  {banner.headline}
-                </div>
-                <div className="text-xs text-[#C8D7F2] mt-0.5 truncate">
-                  {banner.detail}
-                </div>
-              </div>
+          {/* Compact A–Z Letter Status & Quick-Vote Strip */}
+          <CompactLetterTracker
+            guessedLetters={guessedLetters}
+            voteCounts={voteCounts}
+            isVoting={phase === 'VOTING'}
+            onQuickVote={handleQuickVote}
+          />
 
-              {/* Action Buttons: Spin / Buy Vowel / Solve */}
-              <ActionButtons
-                phase={phase}
-                canSpin={canSpin}
-                canBuyVowel={canBuyVowel}
-                canSolve={canSolve}
-                hasRemainingConsonants={hasRemainingConsonants}
-                hasRemainingVowels={hasRemainingVowels}
-                playerRoundBank={activePlayer.roundBank}
-                onSpin={handleSpinButton}
-                onBuyVowel={() => {
-                  setPhase('PICK_VOWEL');
-                  setBanner({
-                    headline: `Buy a Vowel · £${VOWEL_COST}`,
-                    detail: `${activePlayer.name}, select A, E, I, O, or U.`,
-                    tone: 'teal',
-                  });
-                }}
-                onCancelVowel={() => {
-                  setPhase('CHOOSE_ACTION');
-                  setBanner({
-                    headline: `${activePlayer.name}'s Turn`,
-                    detail: 'Spin the wheel, buy a vowel, or solve the puzzle.',
-                    tone: 'neutral',
-                  });
-                }}
-                onSolve={() => setSolveOpen(true)}
+          {/* Bottom Split: Session Leaderboard (5) + Live Chat & Instant Solve (7) */}
+          <div className="flex-1 min-h-0 grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+            <div className="sm:col-span-5 min-h-0">
+              <SessionLeaderboard
+                entries={leaderboard}
+                lastWinnerUsername={lastWinnerUsername}
               />
             </div>
-          </section>
-
-          {/* RIGHT STAGE COLUMN: Puzzle Board + Scoreboard + A-Z Keyboard */}
-          <section className="lg:col-span-7 flex flex-col justify-between gap-3 min-h-0 order-1 lg:order-2">
-            {/* 4-Row Game Show Puzzle Board + Category Banner */}
-            <div className="shrink-0">
-              <PuzzleBoard
-                grid={boardLayout.grid}
-                category={currentPuzzle.category}
-                revealedPositions={revealedPositions}
-                highlightedPositions={highlightedPositions}
+            <div className="sm:col-span-7 min-h-0">
+              <StreamChatPanel
+                messages={chatMessages}
+                username={chatUsername}
+                isVoting={phase === 'VOTING'}
+                onUsernameChange={setChatUsername}
+                onSendMessage={handleChatMessage}
+                onSimulateBurst={handleSimulateBurst}
               />
             </div>
+          </div>
+        </section>
+      </main>
 
-            {/* 1-3 Player Scoreboard */}
-            <div className="shrink-0">
-              <Scoreboard
-                players={players}
-                activePlayerIndex={activePlayerIndex}
-                isSoloMode={isSoloMode}
-                soloLives={soloLives}
-                soloHighScore={soloHighScore}
-              />
-            </div>
-
-            {/* Separated Consonants & Vowels On-Screen Keyboard */}
-            <div className="shrink-0">
-              <LetterKeyboard
-                phase={phase}
-                guessedLetters={guessedLetters}
-                onSelectLetter={handleSelectLetter}
-                activeWedgeValue={activeWedge?.type === 'cash' ? activeWedge.value : null}
-              />
-            </div>
-          </section>
-        </main>
-      )}
+      {/* Winner Banner (Non-blocking top broadcast overlay with 5s auto-next) */}
+      <WinnerBanner
+        visible={phase === 'ROUND_WON' && winnerInfo !== null}
+        winnerUsername={winnerInfo?.username ?? null}
+        awardedAmount={winnerInfo?.awarded ?? 0}
+        phrase={currentPuzzle.phrase}
+        category={currentPuzzle.category}
+        nextCountdown={nextCountdown}
+        onNextNow={handleSkipPuzzle}
+      />
 
       {/* Confetti Celebration */}
       <ConfettiOverlay active={confettiActive} />
 
-      {/* Solve Modal */}
-      <SolveModal
-        isOpen={solveOpen}
-        category={currentPuzzle.category}
-        playerName={activePlayer.name}
-        onClose={() => setSolveOpen(false)}
-        onSubmitSolve={handleSubmitSolve}
-      />
-
       {/* Host / Custom Puzzle Modal */}
       <CustomPuzzleModal
         isOpen={customModalOpen}
-        onClose={() => {
-          setCustomModalOpen(false);
-          setPendingStartConfig(null);
-        }}
+        onClose={() => setCustomModalOpen(false)}
         onLoadCustomPuzzle={handleLoadCustomPuzzle}
-      />
-
-      {/* Free Spin Decision Modal */}
-      <FreeSpinModal
-        isOpen={phase === 'FREE_SPIN_PROMPT' && pendingFreeSpin !== null}
-        playerName={activePlayer.name}
-        reason={pendingFreeSpin?.reason ?? ''}
-        remainingTokens={activePlayer.freeSpins}
-        onUseFreeSpin={handleUseFreeSpin}
-        onDecline={handleDeclineFreeSpin}
-      />
-
-      {/* Round Won / Solo Game Over Modal */}
-      <RoundEndModal
-        mode={
-          phase === 'ROUND_WON'
-            ? 'ROUND_WON'
-            : phase === 'SOLO_GAME_OVER'
-            ? 'SOLO_GAME_OVER'
-            : null
-        }
-        winner={roundWinner}
-        bankedAmount={lastRoundBanked}
-        phrase={currentPuzzle.phrase}
-        category={currentPuzzle.category}
-        players={players}
-        isSoloMode={isSoloMode}
-        soloHighScore={soloHighScore}
-        isNewHighScore={isNewHighScore}
-        onNextRound={handleNextRound}
-        onPlayAgain={handlePlayAgainSolo}
-        onOpenCustom={() => setCustomModalOpen(true)}
       />
     </div>
   );
